@@ -178,88 +178,83 @@ jobs:
           } >> "$GITHUB_ENV"
 
           if [ "${{ inputs.ksu_variant }}" == "SukiSU-Nova" ]; then
-            # SukiSU-Nova 管理器已从旧 CNB 结果仓库迁至发布仓库。
-            # web JSON 接口使用专用 Accept 头，可匿名分页读取 Release。
-            # 正式通道取最新正式版，缺失时回退到 manager-ci 测试版；
-            # 最新通道直接取滚动 manager-ci。
-            CNB_WEB="https://cnb.cool/shirkneko/sukisu-release/-/releases"
+            # Nova 已迁移至 zako Forgejo；正式通道仅接受正式版，最新通道取 manager-ci。
+            ZAKO_API="https://git.zako.shirkneko.top:20004/api/v1/repos/shirkneko/SukiSU/releases"
             REPO_URL="https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git"
-            if [ "$CHANNEL_KIND" = "latest" ]; then
-              CNB_PICK_CI=1
-              echo "最新通道：SukiSU-Nova 取 CNB 滚动 Release（manager-ci）"
-            else
-              CNB_PICK_CI=0
-              echo "正式通道：SukiSU-Nova 取 CNB 最新正式 Release（is_prerelease=false）"
-            fi
-            # 自动翻页，避免频繁 CI Release 将正式版或 manager-ci 挤出首页。
-            # here-doc 的 Python 顶层代码与 run 块保持同级，确保 YAML 解析后缩进合法。
-            CNB_PICK=$(python3 - "$CNB_PICK_CI" "$CNB_WEB" <<'PY'
+            echo "SukiSU-Nova：从 zako 获取 Release（$CHANNEL_KIND）"
+            # 保留四列 TSV：tag、APK 文件名、下载 URL、fallback 标志。
+            if ! PICK=$(python3 - "$CHANNEL_KIND" "$ZAKO_API" <<'PY'
           import json, sys, time
           from urllib.request import Request, urlopen
+          from urllib.parse import urlsplit
 
-          want_ci = sys.argv[1] == "1"
-          base_url = sys.argv[2]
-          chosen = None
-          fallback = None
-          fallback_used = 0
-          page = 1
-          fetched = 0
-          while chosen is None:
-            url = f"{base_url}?page={page}&page_size=100"
+          channel, api = sys.argv[1:3]
+          rolling = {"manager-ci", "manager_ci", "nightly", "latest", "ci"}
+
+          def valid_field(value):
+            return isinstance(value, str) and bool(value) and not any(c in value for c in "\t\r\n")
+
+          def eligible_apks(release):
+            apks = []
+            for asset in release.get("assets") or []:
+              name = asset.get("name") or ""
+              url = asset.get("browser_download_url") or ""
+              if not valid_field(name) or not valid_field(url):
+                continue
+              if "/" in name or "\\" in name or urlsplit(url).scheme != "https" or not urlsplit(url).netloc:
+                continue
+              lower = name.lower()
+              if not lower.endswith(".apk") or any(x in lower for x in ("debug", "spoofed", "x86", "armeabi-v7a", "riscv64", "armv7")):
+                continue
+              apks.append((name, url))
+            return sorted(apks, key=lambda a: (0 if "arm64" in a[0].lower() else 1 if "universal" in a[0].lower() else 2, a[0]))
+
+          for page in range(1, 101):
+            url = f"{api}?limit=50&page={page}"
             for attempt in range(3):
               try:
                 request = Request(url, headers={
-                  "Accept": "application/vnd.cnb.web+json",
+                  "Accept": "application/json",
                   "User-Agent": "OnePlus-KernelSU-SUSFS-Manager-Check",
                 })
                 with urlopen(request, timeout=60) as response:
-                  payload = json.load(response)
+                  releases = json.load(response)
+                if not isinstance(releases, list):
+                  raise ValueError("Forgejo Release API did not return an array")
                 break
               except Exception as exc:
+                print(f"获取 zako Release 列表失败 ({attempt + 1}/3): {exc}", file=sys.stderr)
                 if attempt == 2:
                   raise
-                print(f"获取 CNB Release 列表失败，重试 ({attempt + 1}/3): {exc}", file=sys.stderr)
                 time.sleep(5)
-            releases = payload.get("releases") or []
             if not releases:
               break
-            fetched += len(releases)
-            if want_ci:
-              chosen = next((r for r in releases
-                             if r.get("tag_ref", "").endswith("/manager-ci")
-                             and any(a.get("name", "").endswith(".apk") for a in r.get("assets", []))), None)
-            else:
-              if fallback is None:
-                fallback = next((r for r in releases
-                                 if r.get("tag_ref", "").endswith("/manager-ci")
-                                 and any(a.get("name", "").endswith(".apk") for a in r.get("assets", []))), None)
-              chosen = next((r for r in releases
-                             if not r.get("is_prerelease") and not r.get("is_draft")
-                             and any(a.get("name", "").endswith(".apk") for a in r.get("assets", []))), None)
-            total = int(payload.get("release_count") or 0)
-            if (total and fetched >= total) or (not total and len(releases) < 100):
-              break
-            page += 1
-          if chosen is None and fallback is not None:
-            chosen = fallback
-            fallback_used = 1
-          if chosen is None:
-            sys.exit(1)
-          apks = [a for a in chosen.get("assets", []) if a.get("name", "").endswith(".apk")]
-          apks.sort(key=lambda a: (
-            0 if "arm64" in a.get("name", "") else
-            1 if "universal" in a.get("name", "") else 2))
-          apk = apks[0]
-          tag = chosen.get("tag_ref", "").removeprefix("refs/tags/")
-          print(tag, apk.get("name", ""), "https://cnb.cool" + apk.get("path", ""), fallback_used, sep="\t")
+            for release in releases:
+              tag = release.get("tag_name") or ""
+              if not valid_field(tag) or release.get("draft"):
+                continue
+              if channel == "latest":
+                if tag.lower() != "manager-ci":
+                  continue
+              elif release.get("prerelease") or tag.lower() in rolling:
+                continue
+              apks = eligible_apks(release)
+              if not apks:
+                continue
+              name, download_url = apks[0]
+              print(tag, name, download_url, 0, sep="\t")
+              sys.exit(0)
+          sys.exit(f"zako 没有符合 {channel} 通道的 SukiSU-Nova Release APK")
           PY
-            ) || true
-            if [ -z "$CNB_PICK" ]; then
-              echo "::error::CNB Release 负载中没有可用的 SukiSU-Nova 管理器（通道 $CHANNEL_KIND）"
+            ); then
+              echo "::error::无法从 zako 获取 SukiSU-Nova 管理器（通道 $CHANNEL_KIND）"
               exit 1
             fi
-            PICK="$CNB_PICK"
-            echo "Release 候选：$(printf '%s' "$PICK" | cut -f1)（CNB），管理器 $(printf '%s' "$PICK" | cut -f2)"
+            if [ -z "$PICK" ]; then
+              echo "::error::zako Release 中没有可用的 SukiSU-Nova 管理器（通道 $CHANNEL_KIND）"
+              exit 1
+            fi
+            echo "Release 候选：$(printf '%s' "$PICK" | cut -f1)（zako），管理器 $(printf '%s' "$PICK" | cut -f2)"
           else
             if [ "$CHANNEL_KIND" != "release" ]; then
               echo "最新通道：BakaSU 锁定默认分支 HEAD；FinaSU 取 build-manager.yml 最新构建"
@@ -316,7 +311,7 @@ jobs:
           #   2) 只保留带 APK 资产的 Release（排除 debug / spoofed 包）
           #   3) 正式通道只接受正式版（prerelease=false）：rc / beta 等预发布属于"最新"范畴
           #   4) ABI 偏好：BakaSU 取 arm64-v8a，其余优先 universal
-          # （SukiSU-Nova 已在上面从 CNB 解析出 PICK 三件套，跳过本段）
+          # （SukiSU-Nova 已在上面从 zako 解析出 PICK 四件套，跳过本段）
           if [ "${{ inputs.ksu_variant }}" != "SukiSU-Nova" ] && [ -n "$REL_JSON" ]; then
             PICK=$(printf '%s' "$REL_JSON" | jq -r --arg pref "$PREF" \
               --argjson allow_rolling "$ALLOW_ROLLING" --argjson allow_pre "$ALLOW_PRE" '
@@ -360,8 +355,7 @@ jobs:
           fi
 
           # SukiSU-Nova 使用 manager-ci 时，其标签可能停留在旧提交上，而
-          # APK versionCode 按 main 分支提交数计算。因此无论是最新通道，
-          # 还是正式通道回退到测试版，都对齐当前 main HEAD。
+          # APK versionCode 按 main 分支提交数计算，因此最新通道对齐当前 main HEAD。
           if [ "${{ inputs.ksu_variant }}" == "SukiSU-Nova" ] && { [ "$CHANNEL_KIND" = "latest" ] || [ "$REL_TAG" = "manager-ci" ]; }; then
             REL_COMMIT=$(git -C KernelSU rev-parse "origin/main^{commit}" 2>/dev/null || git -C KernelSU rev-parse "HEAD^{commit}" 2>/dev/null || true)
             if [ -z "$REL_COMMIT" ]; then
