@@ -1373,6 +1373,47 @@ runs:
           bash "$GITHUB_WORKSPACE/scripts/susfs_compat/sync_uapi.sh" "$KSU_FOLDER"
         fi
 
+        # SELinux API 可能已被厂商回移植：selinux_state 的存在不代表
+        # avc_has_perm 接受 state 参数。以目标内核 avc.h 的真实声明为准，
+        # 保留权限检查，只修复五参数 API 的调用形式。
+        python3 - "$COMMON_KERNEL_FOLDER/security/selinux/include/avc.h" "$KSU_FOLDER/kernel/include/util.h" <<'PY'
+        from pathlib import Path
+        import re
+        import sys
+
+        avc, util = map(Path, sys.argv[1:])
+        if not util.is_file():
+            print('SukiSU-Nova: util.h absent; AVC compat patch not needed for this layout')
+            sys.exit(0)
+        source = util.read_text(encoding='utf-8')
+        if 'ksu_avc_has_perm_compat' not in source:
+            print('SukiSU-Nova: AVC wrapper absent; skip compat patch')
+            sys.exit(0)
+        header = re.sub(r'/\*.*?\*/|//[^\n]*', '', avc.read_text(encoding='utf-8'), flags=re.S)
+        prototypes = re.findall(r'\bint\s+avc_has_perm\s*\(([^()]*)\)\s*;', header)
+        shapes = {tuple(' '.join(p.split()) for p in proto.split(',')) for proto in prototypes}
+        if len(shapes) != 1:
+            raise SystemExit(f'{avc}: cannot uniquely identify avc_has_perm declaration')
+        params = next(iter(shapes))
+        if len(params) == 6 and re.fullmatch(r'struct\s+selinux_state\s*\*\s*\w+', params[0]):
+            print('SukiSU-Nova: avc_has_perm has state argument; keep upstream wrapper')
+            sys.exit(0)
+        if len(params) != 5 or not re.fullmatch(r'u32\s+\w+', params[0]) or not re.fullmatch(r'struct\s+common_audit_data\s*\*\s*\w+', params[-1]):
+            raise SystemExit(f'{avc}: unrecognized avc_has_perm signature: {params}')
+        pattern = re.compile(r'(?m)^([ \t]*#[ \t]*define[ \t]+ksu_avc_has_perm_compat\(\.\.\.\)[ \t]+)avc_has_perm\([ \t]*&[ \t]*selinux_state[ \t]*,[ \t]*__VA_ARGS__[ \t]*\)([ \t]*(?://[^\n]*)?)$')
+        direct = re.compile(r'(?m)^[ \t]*#[ \t]*define[ \t]+ksu_avc_has_perm_compat\(\.\.\.\)[ \t]+avc_has_perm\([ \t]*__VA_ARGS__[ \t]*\)[ \t]*(?://[^\n]*)?$')
+        updated, n = pattern.subn(r'\g<1>avc_has_perm(__VA_ARGS__)\g<2>', source)
+        if n > 1:
+            raise SystemExit(f'{util}: multiple stateful AVC wrappers, review upstream layout')
+        if n == 1:
+            util.write_text(updated, encoding='utf-8')
+            print('SukiSU-Nova: matched five-argument avc_has_perm; adapted wrapper')
+        elif direct.search(source):
+            print('SukiSU-Nova: five-argument AVC wrapper already compatible')
+        else:
+            raise SystemExit(f'{util}: unrecognized ksu_avc_has_perm_compat macro')
+        PY
+
         # 4) 6.12 GKI 树（canoe/mt6789/mt6993 等）以 O=out 构建：make -C out 时
         #    kbuild 给 drivers/kernelsu 的 $(src) 是 "../drivers/kernelsu"（相对），
         #    builtin Makefile 的 "KSU_KERNEL_DIR := $(srctree)/$(src)"（其 ifeq
