@@ -1299,6 +1299,38 @@ runs:
         PY
         echo "SukiSU-Nova 内核版本来源已对齐 $KSU_COMMIT (KSU 版本 $KSU_VERSION)"
 
+        # Nova 的非调试 unity 对象使用 -g0；GENDWARFKSYMS 需要完整 DWARF。
+        # 只在该配置启用时保留内核默认调试信息，不关闭 MODVERSIONS/BTF。
+        if grep -Eq '^[[:space:]]*include[[:space:]].*/cflags\.mk([[:space:]]|$)' "$KSU_KBUILD_FILE"; then
+          KSU_CFLAGS_FILE="KernelSU/kernel/kbuild-config/cflags.mk"
+          python3 - "$KSU_CFLAGS_FILE" <<'PY'
+        from pathlib import Path
+        import sys
+
+        path = Path(sys.argv[1])
+        source = path.read_text(encoding="utf-8")
+        old = "CFLAGS_core/init.o += -g0 -fno-unwind-tables -fno-asynchronous-unwind-tables -fomit-frame-pointer"
+        new = "\n".join([
+            "# Keep full DWARF when the kernel uses gendwarfksyms for symbol versions.",
+            "ifneq ($(CONFIG_GENDWARFKSYMS),y)",
+            "CFLAGS_core/init.o += -g0",
+            "endif",
+            "CFLAGS_core/init.o += -fno-unwind-tables -fno-asynchronous-unwind-tables -fomit-frame-pointer",
+        ])
+        lines = source.splitlines()
+        if lines.count(old) == 1 and new not in source:
+            lines[lines.index(old)] = new
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            print(f"SukiSU-Nova: preserve DWARF for CONFIG_GENDWARFKSYMS=y ({path})")
+        elif new in source and old not in lines:
+            print(f"SukiSU-Nova: DWARF compatibility already applied ({path})")
+        elif any("-g0" in line.split() for line in lines if line.lstrip().startswith("CFLAGS")):
+            raise SystemExit(f"{path}: unrecognized -g0 override; review upstream cflags before building")
+        else:
+            print(f"SukiSU-Nova: no -g0 override found ({path})")
+        PY
+        fi
+
         # 旧版品牌处理只支持平铺的 Makefile/Kbuild；模块化布局保留上游版本标识。
         if [ "$KSU_VERSION_FILE" = "$KSU_KBUILD_FILE" ] && [ -f "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" ]; then
           bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" "$KSU_FOLDER" sukisu
