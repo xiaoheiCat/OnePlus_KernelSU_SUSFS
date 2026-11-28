@@ -30,7 +30,7 @@ inputs:
     type: boolean
     default: false
   ksu_commit:
-    description: 'Align the kernel-side KSU version source with the latest officially uploaded manager build: BakaSU checks KernelSU out at this commit, SukiSU-Nova rewrites its builtin Makefile REPO_BRANCH to it (empty = follow the passed branch/HEAD)'
+    description: 'Align the kernel-side KSU version source with the latest officially uploaded manager build: BakaSU checks KernelSU out at this commit, SukiSU-Nova pins its builtin version config to it (empty = use upstream main HEAD for Nova, otherwise follow the passed branch/HEAD)'
     required: false
     type: string
     default: ''
@@ -1197,84 +1197,112 @@ runs:
         curl --fail --location --proto '=https' -LSs "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/main/kernel/setup.sh" | bash -s "$KSU_INPUT"
         git submodule update --init --recursive || true
 
-        # builtin 分支的 kernel/Makefile 仍是迁移前的模板（旧仓库名、GitHub API、
-        # -4001 偏移），改写为 zako 新仓库与 main/Kbuild 的新版公式
-        # （KSU_VERSION = 30000 + 提交数 + 996），否则内核版本对不上管理器。
-        KSU_MK="KernelSU/kernel/Makefile"
-        python3 - "$KSU_MK" <<'PY'
+        # builtin 新版将版本定义拆到 kbuild-config/version.mk；兼容旧 Kbuild / Makefile。
+        # 保留 builtin 源码，锁定管理器对应提交的版本计算，避免远程 API 计数漂移。
+        KSU_KBUILD_FILE="KernelSU/kernel/Makefile"
+        if [ -f KernelSU/kernel/Kbuild ]; then
+          KSU_KBUILD_FILE="KernelSU/kernel/Kbuild"
+        fi
+        KSU_VERSION_FILE="$KSU_KBUILD_FILE"
+        if grep -Eq '^[[:space:]]*include[[:space:]].*/version\.mk([[:space:]]|$)' "$KSU_KBUILD_FILE"; then
+          KSU_VERSION_FILE="KernelSU/kernel/kbuild-config/version.mk"
+        fi
+        if [ ! -f "$KSU_VERSION_FILE" ]; then
+          echo "::error::SukiSU-Nova 版本定义文件不存在: $KSU_VERSION_FILE"
+          exit 1
+        fi
+        echo "SukiSU-Nova version config: $KSU_VERSION_FILE"
+
+        # 管理器 Release 对应的 SHA 是版本计算来源，不切换 builtin 内核源码分支。
+        KSU_COMMIT="${{ inputs.ksu_commit }}"
+        if [ -z "$KSU_COMMIT" ]; then
+          echo "::warning::未提供管理器提交，使用当前远端 main HEAD 计算版本"
+          git -C KernelSU fetch origin refs/heads/main
+          KSU_COMMIT="$(git -C KernelSU rev-parse 'FETCH_HEAD^{commit}')"
+        fi
+        if ! [[ "$KSU_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::无效的 SukiSU-Nova 管理器提交 SHA: $KSU_COMMIT"
+          exit 1
+        fi
+        if [ "$(git -C KernelSU rev-parse --is-shallow-repository)" = true ]; then
+          git -C KernelSU fetch --unshallow origin
+        fi
+        if [ "$(git -C KernelSU rev-parse --is-shallow-repository)" != false ]; then
+          echo "::error::KernelSU 历史不完整，无法可靠计算版本"
+          exit 1
+        fi
+        if ! git -C KernelSU cat-file -e "$KSU_COMMIT^{commit}" 2>/dev/null; then
+          git -C KernelSU fetch origin "$KSU_COMMIT"
+        fi
+        if [ "$(git -C KernelSU rev-parse "$KSU_COMMIT^{commit}")" != "$KSU_COMMIT" ]; then
+          echo "::error::无法验证 SukiSU-Nova 管理器提交: $KSU_COMMIT"
+          exit 1
+        fi
+        COMMITS="$(git -C KernelSU rev-list --count "$KSU_COMMIT")"
+        if ! [[ "$COMMITS" =~ ^[1-9][0-9]*$ ]]; then
+          echo "::error::无效的 SukiSU-Nova 提交计数: $COMMITS"
+          exit 1
+        fi
+        KSU_VERSION=$((30000 + COMMITS + 996))
+        KSU_RELEASE_TAG="$(git -C KernelSU describe --tags --abbrev=0 --match 'v[0-9]*' "$KSU_COMMIT" 2>/dev/null || true)"
+
+        python3 - "$KSU_VERSION_FILE" "$KSU_COMMIT" "$COMMITS" "$KSU_VERSION" "$KSU_RELEASE_TAG" <<'PY'
         from pathlib import Path
+        import re
         import sys
 
         path = Path(sys.argv[1])
+        commit, count, version, tag = sys.argv[2:]
+        if int(version) != 30000 + int(count) + 996:
+            raise SystemExit("SukiSU-Nova version arithmetic mismatch")
+        source = path.read_text(encoding="utf-8")
+        if "-DKSU_VERSION=$(KSU_VERSION)" not in source:
+            raise SystemExit(f"{path}: no recognized KSU_VERSION compiler flag")
         api = "https://git.zako.shirkneko.top:20004/api/v1/repos/$(REPO_OWNER)/$(REPO_NAME)"
-        want = {
-            "REPO_OWNER  :=": "REPO_OWNER  := shirkneko\n",
-            "REPO_NAME   :=": "REPO_NAME   := SukiSU\n",
-            "VERSION_OFFSET  :=": "VERSION_OFFSET  := 996\n",
-            "GITHUB_API_BASE  :=": "GITHUB_API_BASE  := " + api + "\n",
-            "KSU_GITHUB_VER   :=": "KSU_GITHUB_VER   := $(shell $(CURL_BIN) -s \"$(GITHUB_API_BASE)/releases/latest\" 2>/dev/null | grep -o '\"tag_name\":\"[^\"]*\"' | head -1 | cut -d'\"' -f4 | sed 's/^v//')\n",
-            "GITHUB_COMMITS   :=": "GITHUB_COMMITS   := $(shell $(CURL_BIN) -s -D - -o /dev/null \"$(GITHUB_API_BASE)/commits?sha=$(REPO_BRANCH)&limit=1\" 2>/dev/null | tr -d '\\r' | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\\([0-9]*\\).*/\\1/p')\n",
-            "RELEASE_API_BASE :=": "RELEASE_API_BASE := " + api + "\n",
-            "KSU_RELEASE_VER  :=": "KSU_RELEASE_VER  := $(shell $(CURL_BIN) -s \"$(RELEASE_API_BASE)/releases/latest\" 2>/dev/null | grep -o '\"tag_name\":\"[^\"]*\"' | head -1 | cut -d'\"' -f4 | sed 's/^v//')\n",
-            "RELEASE_COMMITS  :=": "RELEASE_COMMITS  := $(shell $(CURL_BIN) -s -D - -o /dev/null \"$(RELEASE_API_BASE)/commits?sha=$(REPO_BRANCH)&limit=1\" 2>/dev/null | tr -d '\\r' | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\\([0-9]*\\).*/\\1/p')\n",
-            "KSU_VERSION     :=": "KSU_VERSION     := $(if $(LOCAL_COUNT),$(shell expr $(VERSION_BASE) + $(LOCAL_COUNT) + $(VERSION_OFFSET)),13000)\n",
+        tag = tag[1:] if re.fullmatch(r"v[0-9][0-9A-Za-z.+_-]*", tag) else ""
+        required = {
+            "REPO_OWNER": "shirkneko",
+            "REPO_NAME": "SukiSU",
+            "REPO_BRANCH": commit,
+            "VERSION_BASE": "30000",
+            "VERSION_OFFSET": "996",
+            "LOCAL_COUNT": count,
+            "KSU_VERSION": "$(shell expr $(VERSION_BASE) + $(LOCAL_COUNT) + $(VERSION_OFFSET))",
         }
-        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        optional = {
+            "GITHUB_API_BASE": api,
+            "RELEASE_API_BASE": api,
+            "GITHUB_COMMITS": count,
+            "RELEASE_COMMITS": count,
+            "KSU_GITHUB_VER": tag,
+            "KSU_RELEASE_VER": tag,
+        }
+        edits = {**required, **optional}
+        assign = re.compile(r"^( *)([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?::=|\?=|\+=|=)[ \t]*(.*)$")
         out, seen = [], set()
-        for line in lines:
-            for prefix, repl in want.items():
-                if line.startswith(prefix):
-                    out.append(repl)
-                    seen.add(prefix)
-                    break
-            else:
+        for line in source.splitlines():
+            match = assign.fullmatch(line)
+            if not match or match[2] not in edits:
                 out.append(line)
-        aliases = {
-            "GITHUB_API_BASE  :=": "RELEASE_API_BASE :=",
-            "KSU_GITHUB_VER   :=": "KSU_RELEASE_VER  :=",
-            "GITHUB_COMMITS   :=": "RELEASE_COMMITS  :=",
-        }
-        missing = sorted(
-            prefix for prefix in want
-            if prefix not in aliases.values()
-            and prefix not in seen
-            and aliases.get(prefix, prefix) not in seen
-        )
+                continue
+            key = match[2]
+            if key in seen or line.rstrip().endswith("\\"):
+                raise SystemExit(f"{path}: ambiguous or multiline assignment for {key}")
+            out.append(f"{match[1]}{key} := {edits[key]}")
+            seen.add(key)
+        missing = sorted(set(required) - seen)
         if missing:
-            raise SystemExit("SukiSU builtin kernel/Makefile 版本来源改写失败: " + ", ".join(missing))
-        path.write_text("".join(out), encoding="utf-8")
-        print("Patched SukiSU builtin kernel/Makefile (zako repo, +996 offset)")
+            raise SystemExit(f"{path}: missing version definitions: {', '.join(missing)}")
+        path.write_text("\n".join(out) + "\n", encoding="utf-8")
+        print(f"Patched SukiSU-Nova version config: {path}")
+        print(f"Pinned manager commit {commit}, count {count}, KSU version {version}")
         PY
-        if grep -qE 'SukiSU-Nova|api\.github\.com' "$KSU_MK"; then
-          echo "::error::SukiSU builtin kernel/Makefile 仍引用旧仓库，版本来源改写失败"
-          exit 1
-        fi
+        echo "SukiSU-Nova 内核版本来源已对齐 $KSU_COMMIT (KSU 版本 $KSU_VERSION)"
 
-        # 保证内核 KSU 版本与拉取的管理器安装包严格一致
-        KSU_COMMIT="${{ inputs.ksu_commit }}"
-        if [ -n "$KSU_COMMIT" ]; then
-          if ! git -C KernelSU fetch origin "$KSU_COMMIT" 2>/dev/null; then
-            echo "官方构建提交 $KSU_COMMIT 已存在于本地克隆，跳过 fetch"
-          fi
-          if ! git -C KernelSU cat-file -e "$KSU_COMMIT^{commit}" 2>/dev/null; then
-            echo "::error::官方构建提交 $KSU_COMMIT 不在 KernelSU 仓库中，无法对齐版本来源"
-            exit 1
-          fi
-          if ! sed -i -E "s|^(REPO_BRANCH[[:space:]]*[:?+]?=)[[:space:]]*main[[:space:]]*\$|\1 $KSU_COMMIT|" KernelSU/kernel/Makefile; then
-            echo "::error::改写 KernelSU/kernel/Makefile 的 REPO_BRANCH 失败，无法对齐管理器版本"
-            exit 1
-          fi
-          if ! grep -qE "^REPO_BRANCH[[:space:]]*[:?+]?=[[:space:]]*$KSU_COMMIT[[:space:]]*\$" KernelSU/kernel/Makefile; then
-            echo "::error::未能在 KernelSU/kernel/Makefile 中对齐 REPO_BRANCH（上游 Makefile 结构可能已变化），无法对齐管理器版本"
-            exit 1
-          fi
-          echo "SukiSU-Nova 内核侧版本来源已对齐官方上传构建提交 $KSU_COMMIT (KSU 版本 $((30000 + $(git -C KernelSU rev-list --count "$KSU_COMMIT") + 996)))"
-        fi
-
-        # SukiSU-Nova 版本名默认带 @分支名 后缀，改写为品牌标识
-        if [ -f "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" ]; then
+        # 旧版品牌处理只支持平铺的 Makefile/Kbuild；模块化布局保留上游版本标识。
+        if [ "$KSU_VERSION_FILE" = "$KSU_KBUILD_FILE" ] && [ -f "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" ]; then
           bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" "$KSU_FOLDER" sukisu
-          echo "✅ SukiSU-Nova 版本标识已注入 @LingLuo"
+          echo "✅ SukiSU-Nova 旧版版本标识处理完成"
         fi
 
         # ── Kernel-tree API compatibility for SukiSU-Nova (auto-detected, all kernel versions) ──
@@ -1321,7 +1349,7 @@ runs:
         #      No rule to make target '../../drivers/kernelsu/preinit/runner/runner.c'
         #    改为 $(wildcard) 自校验拼接：拼出的路径看得到 runner.c 才用它，
         #    否则退回 $(src)；≤6.6 树取值与原来一致（FinaSU 同款修法）。
-        SU_KB="$KSU_FOLDER/kernel/Makefile"
+        SU_KB="$KSU_KBUILD_FILE"
         if [ -f "$SU_KB" ] && grep -qF 'KSU_KERNEL_DIR := $(srctree)/$(src)' "$SU_KB"; then
           sed -i 's|^KSU_KERNEL_DIR := \$(srctree)/\$(src)$|KSU_KERNEL_DIR := $(if $(wildcard $(srctree)/$(src)/preinit/runner/runner.c),$(srctree)/$(src),$(src))|' "$SU_KB"
           grep -qF 'KSU_KERNEL_DIR := $(if $(wildcard $(srctree)/$(src)/preinit/runner/runner.c),$(srctree)/$(src),$(src))' "$SU_KB" \
@@ -1336,21 +1364,8 @@ runs:
         echo "KSU_COMMIT_SHA=$KSU_COMMIT_SHA" >> $GITHUB_ENV
         echo "KSU_COMMIT_DATE=$(git log -1 --format=%cd --date=format:'%Y-%m-%d %H:%M:%S %z' 2>/dev/null || echo unknown)" >> $GITHUB_ENV
 
-        # 计算 KSUVER 用于 ZIP 命名（与 Kbuild 同源：已对齐时用官方构建提交的提交数，
-        # 否则用 zako API 的 main 分支提交数，最后回退本地 rev-list）
-        if [ -n "${KSU_COMMIT:-}" ]; then
-          COMMITS=$(git rev-list --count "$KSU_COMMIT")
-        else
-          COMMITS=$(curl -s -D - -o /dev/null \
-            "https://git.zako.shirkneko.top:20004/api/v1/repos/shirkneko/SukiSU/commits?sha=main&limit=1" \
-            | tr -d '\r' | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\([0-9]*\).*/\1/p' || true)
-          if [ -z "$COMMITS" ]; then
-            COMMITS=$(git rev-list --count main 2>/dev/null || echo "0")
-          fi
-        fi
-        KSU_VERSION=$(expr 30000 + ${COMMITS:-0} + 996)
-        
-        
+        # ZIP 元数据复用已锁定、校验的 KSU_VERSION，不再重新查询 API。
+
         cd ..
         
         echo "Add SukiSU-Nova Configuration Settings"
